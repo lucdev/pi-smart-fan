@@ -1,0 +1,199 @@
+#!/bin/bash
+set -e
+
+if ! command -v whiptail >/dev/null 2>&1; then
+    echo "Instalando interfaz de terminal..."
+    sudo apt-get update -qq && sudo apt-get install -y -qq whiptail
+fi
+
+if [ -f "/boot/firmware/config.txt" ]; then
+    CONFIG_FILE="/boot/firmware/config.txt"
+elif [ -f "/boot/config.txt" ]; then
+    CONFIG_FILE="/boot/config.txt"
+else
+    echo "Error: No se encontró config.txt"
+    exit 1
+fi
+
+HW_CHOICE=$(whiptail --title "Pi Smart Fan & Power - Instalador" \
+--menu "Selecciona tu configuración de hardware:" 15 65 3 \
+"1" "Módulo 2-en-1 (Pin 8 / GPIO 14 + Botón Pin 5)" \
+"2" "Protoboard / Pin Personalizado (Ej. Pin 11 / GPIO 17)" \
+"3" "Solo Ventilador en Pin 8 / GPIO 14 (Sin botón)" 3>&1 1>&2 2>&3) || exit 1
+
+case $HW_CHOICE in
+    1) GPIO_PIN=14; USE_BTN=1 ;;
+    2)
+        GPIO_PIN=$(whiptail --title "Pin GPIO Personalizado" \
+        --inputbox "Ingresa el número BCM del pin GPIO (Ej: 17 para Pin físico 11):" 10 60 "17" 3>&1 1>&2 2>&3) || exit 1
+        USE_BTN=1
+        ;;
+    3) GPIO_PIN=14; USE_BTN=0 ;;
+esac
+
+TEMP_C=$(whiptail --title "Umbral Térmico de Encendido" \
+--menu "El ventilador encenderá al llegar a esta temperatura y se apagará 10°C abajo:" 15 65 4 \
+"60" "60 °C (Enciende 60°C -> Apaga 50°C - Recomendado)" \
+"55" "55 °C (Enciende 55°C -> Apaga 45°C)" \
+"50" "50 °C (Enciende 50°C -> Apaga 40°C)" \
+"65" "65 °C (Enciende 65°C -> Apaga 55°C)" 3>&1 1>&2 2>&3) || exit 1
+
+TEMP_MC=$((TEMP_C * 1000))
+
+sudo sed -i '/dtoverlay=gpio-fan/d' "$CONFIG_FILE"
+sudo sed -i '/dtoverlay=gpio-shutdown/d' "$CONFIG_FILE"
+
+echo "dtoverlay=gpio-fan,gpiopin=${GPIO_PIN},temp=${TEMP_MC}" | sudo tee -a "$CONFIG_FILE" > /dev/null
+if [ "$USE_BTN" -eq 1 ]; then
+    echo "dtoverlay=gpio-shutdown" | sudo tee -a "$CONFIG_FILE" > /dev/null
+fi
+
+sudo tee /usr/local/bin/fan-daemon > /dev/null << 'EOF'
+#!/bin/bash
+FAN_DEV=$(grep -l "gpio-fan" /sys/class/thermal/cooling_device*/type | sed "s|/type||")
+STATE_FILE="/var/tmp/fan_state.dat"
+LOG_FILE="/var/log/fan_cycles.log"
+[ -z "$FAN_DEV" ] && exit 1
+
+LAST_STATE=$(cat "$FAN_DEV/cur_state")
+STATE_START=$(date +%s)
+echo "$LAST_STATE|$STATE_START|Sin ciclos previos" > "$STATE_FILE"
+
+while true; do
+    STATE=$(cat "$FAN_DEV/cur_state")
+    if [ "$STATE" != "$LAST_STATE" ]; then
+        NOW=$(date +%s)
+        ELAPSED=$((NOW - STATE_START))
+        DUR=$(printf "%02dh %02dm %02ds" $((ELAPSED / 3600)) $(((ELAPSED % 3600) / 60)) $((ELAPSED % 60)))
+        LABEL=$([ "$LAST_STATE" = "1" ] && echo "PRENDIDO" || echo "APAGADO")
+        PREV_INFO="Estuvo ${LABEL}: ${DUR}"
+        echo "$(date '+%Y-%m-%d %H:%M:%S') - ${PREV_INFO}" >> "$LOG_FILE"
+        echo "$STATE|$NOW|$PREV_INFO" > "$STATE_FILE"
+        LAST_STATE="$STATE"
+        STATE_START=$NOW
+    fi
+    sleep 2
+done
+EOF
+sudo chmod +x /usr/local/bin/fan-daemon
+
+sudo tee /etc/systemd/system/fan-logger.service > /dev/null << 'EOF'
+[Unit]
+Description=Monitor persistente de ciclos del ventilador GPIO
+After=multi-user.target
+
+[Service]
+ExecStart=/usr/local/bin/fan-daemon
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+if command -v systemctl >/dev/null 2>&1; then
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now fan-logger.service
+fi
+
+sudo tee /usr/local/bin/smartfan > /dev/null << 'EOF'
+#!/bin/bash
+FAN_DEV=$(grep -l "gpio-fan" /sys/class/thermal/cooling_device*/type | sed "s|/type||")
+STATE_FILE="/var/tmp/fan_state.dat"
+LOG_FILE="/var/log/fan_cycles.log"
+CONFIG_FILE=$([ -f "/boot/firmware/config.txt" ] && echo "/boot/firmware/config.txt" || echo "/boot/config.txt")
+
+format_time() { printf "%02dh %02dm %02ds" $(($1 / 3600)) $((($1 % 3600) / 60)) $(($1 % 60)); }
+
+live_monitor() {
+    tput civis
+    trap "tput cnorm; return" INT TERM
+    while true; do
+        NOW=$(date +%s)
+        TEMP=$(awk '{printf "%.1f", $1/1000}' /sys/class/thermal/thermal_zone0/temp)
+        STATE=$(cat "$FAN_DEV/cur_state" 2>/dev/null || echo "0")
+        if [ -f "$STATE_FILE" ]; then
+            IFS='|' read -r SAVED_STATE STATE_START PREV_INFO < "$STATE_FILE"
+        else
+            STATE_START=$NOW; PREV_INFO="Esperando datos..."
+        fi
+        CURRENT_ELAPSED=$((NOW - STATE_START))
+        if awk "BEGIN{exit !($TEMP >= 60.0)}"; then TC="\033[1;31m"
+        elif awk "BEGIN{exit !($TEMP >= 50.0)}"; then TC="\033[1;33m"
+        else TC="\033[1;32m"; fi
+        FT=$([ "$STATE" = "1" ] && echo "\033[1;32mPRENDIDO\033[0m" || echo "\033[1;31mAPAGADO\033[0m")
+
+        clear
+        echo "===================================================="
+        echo "   MONITOR TÉRMICO PERSISTENTE - PI SMART FAN"
+        echo "===================================================="
+        echo -e " Temperatura actual : ${TC}${TEMP} °C\033[0m"
+        echo -e " Estado ventilador  : ${FT}"
+        echo -e " Tiempo en estado   : \033[1;36m$(format_time $CURRENT_ELAPSED)\033[0m"
+        echo "----------------------------------------------------"
+        echo -e " Ciclo anterior     : \033[1;37m${PREV_INFO}\033[0m"
+        echo "===================================================="
+        echo " Presiona Ctrl + C para volver al menú"
+        sleep 1
+    done
+}
+
+if [ "$(basename "$0")" = "temp" ]; then
+    live_monitor
+    exit 0
+fi
+
+while true; do
+    TEMP_NOW=$(awk '{printf "%.1f", $1/1000}' /sys/class/thermal/thermal_zone0/temp)
+    STATE_NOW=$(cat "$FAN_DEV/cur_state" 2>/dev/null || echo "0")
+    ST_TXT=$([ "$STATE_NOW" = "1" ] && echo "PRENDIDO" || echo "APAGADO")
+
+    CHOICE=$(whiptail --title "Pi Smart Fan & Power - Panel de Control" \
+    --menu "Temperatura: ${TEMP_NOW} °C  |  Ventilador: ${ST_TXT}" 16 65 5 \
+    "1" "Monitor en vivo con cronómetro y colores (temp)" \
+    "2" "Ver historial de ciclos (.log)" \
+    "3" "Cambiar temperatura de encendido" \
+    "4" "Desinstalar todo el software" \
+    "5" "Salir" 3>&1 1>&2 2>&3) || exit 0
+
+    case $CHOICE in
+        1) live_monitor ;;
+        2)
+            if [ -f "$LOG_FILE" ]; then
+                whiptail --title "Historial de Ciclos" --textbox "$LOG_FILE" 18 70
+            else
+                whiptail --msgbox "Aún no hay cambios de ciclo registrados." 8 50
+            fi
+            ;;
+        3)
+            NEW_T=$(whiptail --title "Nueva Temperatura" \
+            --menu "Selecciona umbral de encendido:" 14 55 4 \
+            "50" "50 °C (Apaga a 40 °C)" \
+            "55" "55 °C (Apaga a 45 °C)" \
+            "60" "60 °C (Apaga a 50 °C)" \
+            "65" "65 °C (Apaga a 55 °C)" 3>&1 1>&2 2>&3) || continue
+            sudo sed -i "s/temp=[0-9]*/temp=$((NEW_T * 1000))/" "$CONFIG_FILE"
+            if whiptail --yesno "Temperatura actualizada a ${NEW_T}°C. ¿Reiniciar ahora para aplicar?" 9 55; then
+                sudo reboot
+            fi
+            ;;
+        4)
+            if whiptail --yesno "¿Seguro que deseas eliminar Pi Smart Fan y limpiar config.txt?" 9 60; then
+                sudo systemctl disable --now fan-logger.service 2>/dev/null || true
+                sudo rm -f /etc/systemd/system/fan-logger.service /usr/local/bin/fan-daemon /usr/local/bin/smartfan /usr/local/bin/temp /var/tmp/fan_state.dat
+                sudo sed -i '/dtoverlay=gpio-fan/d' "$CONFIG_FILE"
+                sudo sed -i '/dtoverlay=gpio-shutdown/d' "$CONFIG_FILE"
+                whiptail --msgbox "Desinstalado correctamente. Reinicia para restaurar los pines." 9 55
+                exit 0
+            fi
+            ;;
+        5) exit 0 ;;
+    esac
+done
+EOF
+
+sudo chmod +x /usr/local/bin/smartfan
+sudo ln -sf /usr/local/bin/smartfan /usr/local/bin/temp
+
+if whiptail --title "Instalación Completada" --yesno "Todo quedó configurado.\n\n- Escribe 'smartfan' para abrir el menú.\n- Escribe 'temp' para ver el monitor en vivo.\n\n¿Deseas reiniciar la Raspberry Pi ahora?" 13 60; then
+    sudo reboot
+fi
