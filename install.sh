@@ -1,11 +1,22 @@
 #!/bin/bash
 set -e
 
+# Guardar ruta del instalador para autoborrarse al finalizar o cancelar
+SCRIPT_PATH=$(readlink -f "$0" 2>/dev/null || echo "$0")
+cleanup_installer() {
+    if [ -f "$SCRIPT_PATH" ] && [[ "$(basename "$SCRIPT_PATH")" == install*.sh ]]; then
+        rm -f "$SCRIPT_PATH"
+    fi
+}
+trap cleanup_installer EXIT
+
+# Validar que se ejecute en una Raspberry Pi
 if ! grep -q "Raspberry Pi" /proc/device-tree/model 2>/dev/null; then
     echo "Error: Este instalador está diseñado únicamente para Raspberry Pi."
     exit 1
 fi
 
+# Pin por defecto: GPIO 14 (Pin 8). Permite pasar otro pin por parámetro (ej: sudo bash install.sh 17)
 GPIO_PIN=${1:-14}
 
 if ! command -v whiptail >/dev/null 2>&1; then
@@ -13,6 +24,7 @@ if ! command -v whiptail >/dev/null 2>&1; then
     sudo apt-get update -qq && sudo apt-get install -y -qq whiptail
 fi
 
+# Detectar o montar config.txt
 if ! sudo test -f "/boot/firmware/config.txt" && ! sudo test -f "/boot/config.txt"; then
     sudo mount -a 2>/dev/null || true
     if [ -b "/dev/mmcblk0p1" ] && ! sudo test -f "/boot/firmware/config.txt"; then
@@ -30,8 +42,9 @@ else
     exit 1
 fi
 
+# Menú único de selección de temperatura
 TEMP_C=$(whiptail --title "Pi Smart Fan & Power - Configuración" \
---menu "Hardware detectado: Módulo 2-en-1 (GPIO ${GPIO_PIN} + Botón Power)\nSelecciona la temperatura de encendido (se apaga 10°C abajo):" 16 70 4 \
+--menu "Hardware: Módulo 2-en-1 (GPIO ${GPIO_PIN} + Botón Power)\nSelecciona la temperatura de encendido (se apaga 10°C abajo):" 16 70 4 \
 "50" "°C  |  Enciende a 50°C -> Apaga a 40°C (Modo máximo frío)" \
 "55" "°C  |  Enciende a 55°C -> Apaga a 45°C (Equilibrado)" \
 "60" "°C  |  Enciende a 60°C -> Apaga a 50°C (Recomendado 24/7)" \
@@ -39,13 +52,18 @@ TEMP_C=$(whiptail --title "Pi Smart Fan & Power - Configuración" \
 
 TEMP_MC=$((TEMP_C * 1000))
 
+# Limpiar residuos y estados temporales de instalaciones previas
+sudo systemctl stop fan-logger.service 2>/dev/null || true
+sudo rm -f /var/tmp/fan_state.dat /run/fan_state.dat
+
+# Actualizar config.txt sin duplicados
 sudo sed -i '/dtoverlay=gpio-fan/d' "$CONFIG_FILE"
 sudo sed -i '/dtoverlay=gpio-shutdown/d' "$CONFIG_FILE"
 
 echo "dtoverlay=gpio-fan,gpiopin=${GPIO_PIN},temp=${TEMP_MC}" | sudo tee -a "$CONFIG_FILE" > /dev/null
 echo "dtoverlay=gpio-shutdown" | sudo tee -a "$CONFIG_FILE" > /dev/null
 
-# Demonio persistente usando tiempo monotónico (/proc/uptime) inmune a saltos de reloj NTP
+# Instalar demonio persistente con tiempo monotónico (/proc/uptime)
 sudo tee /usr/local/bin/fan-daemon > /dev/null << 'EOF'
 #!/bin/bash
 FAN_DEV=$(grep -l "gpio-fan" /sys/class/thermal/cooling_device*/type 2>/dev/null | sed "s|/type||")
@@ -105,12 +123,25 @@ RestartSec=3
 WantedBy=multi-user.target
 EOF
 
+# Configurar rotación automática de logs (máximo 1 MB)
+sudo tee /etc/logrotate.d/pi-smart-fan > /dev/null << 'EOF'
+/var/log/fan_cycles.log {
+    weekly
+    rotate 4
+    size 1M
+    compress
+    missingok
+    notifempty
+    copytruncate
+}
+EOF
+
 if command -v systemctl >/dev/null 2>&1; then
     sudo systemctl daemon-reload
     sudo systemctl enable --now fan-logger.service
 fi
 
-# Panel de control 'smartfan' y monitor 'temp'
+# Instalar panel de control 'smartfan' y acceso directo 'temp'
 sudo tee /usr/local/bin/smartfan > /dev/null << 'EOF'
 #!/bin/bash
 FAN_DEV=$(grep -l "gpio-fan" /sys/class/thermal/cooling_device*/type 2>/dev/null | sed "s|/type||")
@@ -227,12 +258,20 @@ while true; do
             fi
             ;;
         5)
-            if whiptail --yesno "¿Seguro que deseas eliminar Pi Smart Fan y limpiar config.txt?" 9 60; then
+            if whiptail --yesno "¿Seguro que deseas eliminar Pi Smart Fan y limpiar todo el sistema?" 9 62; then
                 sudo systemctl disable --now fan-logger.service 2>/dev/null || true
-                sudo rm -f /etc/systemd/system/fan-logger.service /usr/local/bin/fan-daemon /usr/local/bin/smartfan /usr/local/bin/temp /run/fan_state.dat
+                sudo rm -f /etc/systemd/system/fan-logger.service \
+                           /etc/logrotate.d/pi-smart-fan \
+                           /usr/local/bin/fan-daemon \
+                           /usr/local/bin/smartfan \
+                           /usr/local/bin/temp \
+                           /run/fan_state.dat \
+                           /var/tmp/fan_state.dat \
+                           /var/log/fan_cycles.log*
+                sudo systemctl daemon-reload 2>/dev/null || true
                 sudo sed -i '/dtoverlay=gpio-fan/d' "$CONFIG_FILE"
                 sudo sed -i '/dtoverlay=gpio-shutdown/d' "$CONFIG_FILE"
-                whiptail --msgbox "Desinstalado correctamente. Reinicia para restaurar los pines." 9 55
+                whiptail --msgbox "Todo eliminado limpiamente. Reinicia para restaurar los pines." 9 60
                 exit 0
             fi
             ;;
@@ -245,5 +284,6 @@ sudo chmod +x /usr/local/bin/smartfan
 sudo ln -sf /usr/local/bin/smartfan /usr/local/bin/temp
 
 if whiptail --title "Instalación Completada" --yesno "Todo quedó configurado.\n\n- Escribe 'smartfan' para abrir el menú.\n- Escribe 'temp' para ver el monitor en vivo.\n\n¿Deseas reiniciar la Raspberry Pi ahora?" 13 60; then
+    cleanup_installer
     sudo reboot
 fi
