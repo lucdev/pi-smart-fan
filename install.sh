@@ -6,9 +6,9 @@ if ! command -v whiptail >/dev/null 2>&1; then
     sudo apt-get update -qq && sudo apt-get install -y -qq whiptail
 fi
 
-if [ -f "/boot/firmware/config.txt" ]; then
+if sudo test -f "/boot/firmware/config.txt"; then
     CONFIG_FILE="/boot/firmware/config.txt"
-elif [ -f "/boot/config.txt" ]; then
+elif sudo test -f "/boot/config.txt"; then
     CONFIG_FILE="/boot/config.txt"
 else
     echo "Error: No se encontró config.txt"
